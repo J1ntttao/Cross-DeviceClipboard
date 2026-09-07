@@ -1,0 +1,9 @@
+QT += core gui widgets network
+CONFIG += console c++11
+CONFIG -= app_bundle
+TEMPLATE = app
+TARGET = ui_smoke
+INCLUDEPATH += ..
+SOURCES += ui_smoke.cpp ../mainwindow.cpp ../clipboardmanager.cpp ../lansync.cpp ../autostart.cpp
+HEADERS += ../mainwindow.h ../clipboardmanager.h ../lansync.h ../autostart.h
+win32-msvc*: QMAKE_CXXFLAGS += /utf-8
