@@ -318,6 +318,10 @@ void MainWindow::buildUi()
                 QSettings().setValue("files/accept", checked);
                 m_network->setAcceptFiles(checked);
             });
+    auto *appendHash = new QCheckBox(tr("在文件名末尾添加哈希（SHA-256 前 8 位）"));
+    appendHash->setChecked(m_network->appendFileHash());
+    form->addRow(tr("接收文件名"), appendHash);
+    connect(appendHash, &QCheckBox::toggled, m_network, &LanSync::setAppendFileHash);
     QString defaultDirectory = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
     if (defaultDirectory.isEmpty())
         defaultDirectory = QDir::homePath();

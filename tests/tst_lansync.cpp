@@ -154,6 +154,9 @@ private slots:
         QVERIFY(source.open(QIODevice::WriteOnly));
         QCOMPARE(source.write(contents), qint64(contents.size()));
         source.close();
+        QVERIFY(b.appendFileHash());
+        c.setAppendFileHash(false);
+        QVERIFY(!QSettings().value("files/appendHash", true).toBool());
         a.sendFiles(QStringList{sourcePath}, QStringList{bId, cId});
         QTRY_VERIFY_WITH_TIMEOUT(completed(progressB, QString::fromUtf8("接收完成")), 15000);
         QTRY_VERIFY_WITH_TIMEOUT(completed(progressC, QString::fromUtf8("接收完成")), 15000);
@@ -161,12 +164,20 @@ private slots:
             QDir dir(data.path() + folder);
             const QStringList names = dir.entryList(QDir::Files);
             QCOMPARE(names.size(), 1);
+            const QString hash = QString::fromLatin1(
+                QCryptographicHash::hash(contents, QCryptographicHash::Sha256).toHex().left(8));
+            QCOMPARE(names.first(), folder.endsWith('b') ? "payload_" + hash + ".bin"
+                                                        : QStringLiteral("payload.bin"));
             QFile received(dir.filePath(names.first()));
             QVERIFY(received.open(QIODevice::ReadOnly));
             QCOMPARE(QCryptographicHash::hash(received.readAll(), QCryptographicHash::Sha256),
                      QCryptographicHash::hash(contents, QCryptographicHash::Sha256));
         }
 
+        progressC.clear();
+        a.sendFiles(QStringList{sourcePath}, QStringList{cId});
+        QTRY_VERIFY_WITH_TIMEOUT(completed(progressC, QString::fromUtf8("接收完成")), 15000);
+        QVERIFY(QFileInfo::exists(data.path() + QStringLiteral("/received-c/payload (1).bin")));
         receivedB.clear(); receivedC.clear();
         b.setSyncEnabled(false);
         a.sendClipboard(payload);

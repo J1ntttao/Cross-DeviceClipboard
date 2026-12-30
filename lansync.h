@@ -25,6 +25,8 @@ public:
     void sendClipboard(const QJsonObject &payload);
     void sendFiles(const QStringList &paths, const QStringList &peerIds);
     void setReceiveDirectory(const QString &directory);
+    bool appendFileHash() const;
+    void setAppendFileHash(bool enabled);
     void setAcceptFiles(bool enabled);
 
 signals:

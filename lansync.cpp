@@ -13,7 +13,7 @@
 #include <QNetworkProxy>
 #include <QQueue>
 #include <QRegularExpression>
-#include <QSaveFile>
+#include <QTemporaryFile>
 #include <QSet>
 #include <QSettings>
 #include <QSharedPointer>
@@ -62,7 +62,8 @@ struct OutgoingFile {
 };
 struct IncomingFile {
     QString id, path, label;
-    QSharedPointer<QSaveFile> file;
+    QSharedPointer<QTemporaryFile> file;
+    bool appendHash = true;
     QSharedPointer<QCryptographicHash> hash;
     qint64 size = 0, received = 0, lastActive = 0;
 };
@@ -94,6 +95,7 @@ public:
             QStandardPaths::writableLocation(QStandardPaths::DownloadLocation)
             + "/Cross-DeviceClipboard").toString();
         acceptFiles = settings.value("files/accept", true).toBool();
+        appendHash = settings.value("files/appendHash", true).toBool();
         syncEnabled = settings.value("network/syncEnabled", true).toBool();
         QObject::connect(&udp, &QUdpSocket::readyRead, q, [this] { readDiscovery(); });
         QObject::connect(&server, &QTcpServer::newConnection, q, [this] {
@@ -125,7 +127,8 @@ public:
     QTimer timer;
     QString id, name, receiveDirectory;
     bool started = false, syncEnabled = true, acceptFiles = true;
-    QSet<QString> disabled, seenIds, reservedPaths;
+    bool appendHash = true;
+    QSet<QString> disabled, seenIds;
     QQueue<QString> recentIds;
     QHash<QString, Peer> peers;
     QHash<QTcpSocket *, QSharedPointer<Connection>> connections;
@@ -287,7 +290,6 @@ public:
         for (const auto &file : connection->outgoingFiles)
             emit q->transferProgress(file->id, file->label, file->sent, file->size, QStringLiteral("连接中断"));
         for (const auto &file : connection->incomingFiles) {
-            reservedPaths.remove(file->path);
             emit q->transferProgress(file->id, file->label, file->received, file->size, QStringLiteral("连接中断"));
         }
         QObject::disconnect(socket, nullptr, q, nullptr);
@@ -389,23 +391,15 @@ public:
         fileName.replace('\\', '/');
         fileName = fileName.section('/', -1).trimmed();
         fileName.replace(QRegularExpression(QStringLiteral("[<>:\"/\\\\|?*\\x00-\\x1f]")), "_");
-        while (fileName.endsWith('.') || fileName.endsWith(' ')) fileName.chop(1);
-        if (fileName.isEmpty() || fileName == "." || fileName == "..") return QString();
         if (fileName.size() > 180) fileName = fileName.left(180);
-        const QFileInfo info(fileName);
-        QString base = info.completeBaseName();
-        const QString suffix = info.suffix();
-        if (base.isEmpty()) base = "file";
+        while (fileName.endsWith('.') || fileName.endsWith(' ')) fileName.chop(1);
+        if (fileName.isEmpty()) return {};
         if (QRegularExpression("^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$",
-                              QRegularExpression::CaseInsensitiveOption).match(base).hasMatch()) base.prepend('_');
+                              QRegularExpression::CaseInsensitiveOption)
+                .match(fileName.section('.', 0, 0).trimmed()).hasMatch()) fileName.prepend('_');
         QDir dir(receiveDirectory);
         if (!dir.mkpath(".")) return QString();
-        QString path;
-        do {
-            path = dir.absoluteFilePath(base + "_" + uuid().left(8)
-                + (suffix.isEmpty() ? QString() : "." + suffix));
-        } while (QFileInfo::exists(path) || reservedPaths.contains(path));
-        return path;
+        return dir.absoluteFilePath(fileName);
     }
 
     void reject(QTcpSocket *socket, const QString &fileId, const QString &reason)
@@ -434,13 +428,12 @@ public:
         QSharedPointer<IncomingFile> file(new IncomingFile);
         file->id = fileId; file->path = path; file->size = size; file->lastActive = now();
         file->label = QStringLiteral("接收 ") + QFileInfo(path).fileName();
-        file->file.reset(new QSaveFile(path));
-        file->file->setDirectWriteFallback(false);
+        file->appendHash = appendHash;
+        file->file.reset(new QTemporaryFile(QFileInfo(path).dir().filePath(".clipboard-XXXXXX")));
         file->hash.reset(new QCryptographicHash(QCryptographicHash::Sha256));
-        if (!file->file->open(QIODevice::WriteOnly)) {
+        if (!file->file->open()) {
             reject(socket, fileId, QStringLiteral("无法创建接收文件：") + file->file->errorString()); return;
         }
-        reservedPaths.insert(path);
         connection->incomingFiles.insert(fileId, file);
         emit q->transferProgress(fileId, file->label, 0, size, QStringLiteral("接收中"));
         send(socket, QJsonObject{{"type", "file_accept"}, {"id", fileId}});
@@ -452,7 +445,6 @@ public:
         if (!connection) return;
         const auto file = connection->incomingFiles.take(fileId);
         if (file) {
-            file->file->cancelWriting(); reservedPaths.remove(file->path);
             emit q->transferProgress(fileId, file->label, file->received, file->size, QStringLiteral("失败：") + reason);
         }
         reject(socket, fileId, reason);
@@ -488,17 +480,27 @@ public:
         const QString fileId = object.value("id").toString();
         const auto file = connection->incomingFiles.value(fileId);
         if (!file) return;
-        if (file->received != file->size
-            || object.value("sha256").toString().toLatin1() != file->hash->result().toHex()) {
+        const QByteArray digest = file->hash->result().toHex();
+        if (file->received != file->size || object.value("sha256").toString().toLatin1() != digest) {
             failReceive(socket, fileId, QStringLiteral("文件不完整或校验失败")); return;
         }
-        if (QFileInfo::exists(file->path)) {
-            failReceive(socket, fileId, QStringLiteral("目标文件已经存在")); return;
-        }
-        if (!file->file->commit()) {
+        const QFileInfo target(file->path);
+        QString base = target.fileName();
+        const int dot = base.lastIndexOf('.');
+        const QString extension = dot > 0 ? base.mid(dot) : QString();
+        base.chop(extension.size());
+        if (file->appendHash) base += "_" + QString::fromLatin1(digest.left(8));
+        const QDir dir = target.dir();
+        QString path = dir.filePath(base + extension);
+        for (int n = 1; QFileInfo::exists(path) || QFileInfo(path).isSymLink(); ++n)
+            path = dir.filePath(base + " (" + QString::number(n) + ")" + extension);
+        if (!file->file->flush() || !file->file->rename(path)) {
             failReceive(socket, fileId, QStringLiteral("无法保存文件：") + file->file->errorString()); return;
         }
-        connection->incomingFiles.remove(fileId); reservedPaths.remove(file->path);
+        file->file->setAutoRemove(false);
+        file->path = path;
+        file->label = QStringLiteral("接收 ") + QFileInfo(path).fileName();
+        connection->incomingFiles.remove(fileId);
         send(socket, QJsonObject{{"type", "file_done"}, {"id", fileId}});
         emit q->transferProgress(fileId, file->label, file->size, file->size, QStringLiteral("接收完成"));
         emit q->notification(QStringLiteral("文件已保存：") + file->path);
@@ -667,6 +669,12 @@ void LanSync::sendFiles(const QStringList &paths, const QStringList &peerIds)
         d->pump(peer.socket);
     }
     if (!queued) emit error(QStringLiteral("没有可发送的文件或已连接的目标设备。"));
+}
+bool LanSync::appendFileHash() const { return d->appendHash; }
+void LanSync::setAppendFileHash(bool enabled)
+{
+    d->appendHash = enabled;
+    QSettings().setValue("files/appendHash", enabled);
 }
 void LanSync::setReceiveDirectory(const QString &directory)
 {
